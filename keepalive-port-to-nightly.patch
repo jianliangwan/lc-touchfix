@@ -1,0 +1,629 @@
+diff --git a/LiveContainerSwiftUI/App/LiveContainerSwiftUIApp.swift b/LiveContainerSwiftUI/App/LiveContainerSwiftUIApp.swift
+index 8c2463b..2da4b94 100644
+--- a/LiveContainerSwiftUI/App/LiveContainerSwiftUIApp.swift
++++ b/LiveContainerSwiftUI/App/LiveContainerSwiftUIApp.swift
+@@ -71,6 +71,7 @@ struct LiveContainerSwiftUIApp : SwiftUI.App {
+         if let tempURLSchemes {
+             UserDefaults.lcShared().set(Array(tempURLSchemes), forKey: "LCGuestURLSchemes")
+         }
++        LCKeepAliveManager.shared.applyStoredSettings()
+         Task {
+             await Self.initMiscellaneous()
+         }
+diff --git a/LiveContainerSwiftUI/Views/Settings/LCMultitaskSettingView.swift b/LiveContainerSwiftUI/Views/Settings/LCMultitaskSettingView.swift
+index 61b166e..94b89d1 100644
+--- a/LiveContainerSwiftUI/Views/Settings/LCMultitaskSettingView.swift
++++ b/LiveContainerSwiftUI/Views/Settings/LCMultitaskSettingView.swift
+@@ -6,6 +6,11 @@
+ //
+ 
+ import SwiftUI
++import UIKit
++import CoreLocation
++import AVFoundation
++import AVKit
++import CoreVideo
+ 
+ struct LCMultitaskSettingView: View {
+     @AppStorage("LCMultitaskMode", store: LCUtils.appGroupUserDefault) var multitaskMode: MultitaskMode = .virtualWindow
+@@ -19,7 +24,11 @@ struct LCMultitaskSettingView: View {
+     @AppStorage("LCDockWidth", store: LCUtils.appGroupUserDefault) var dockWidth: Double = 80
+     @AppStorage("LCHideCollapsedDock", store: LCUtils.appGroupUserDefault) var hideCollapsedDock: Bool = false
+     @AppStorage("LCRedirectURLToHost", store: LCUtils.appGroupUserDefault) var redirectURLToHost = false
+-    
++
++    @AppStorage("LCLocationKeepAlive") var locationKeepAlive = true
++    @AppStorage("LCBackgroundAudioKeepAlive") var backgroundAudioKeepAlive = false
++    @AppStorage("LCPiPKeepAlive") var pipKeepAlive = false
++
+     var body: some View {
+         List {
+             Section {
+@@ -64,6 +73,31 @@ struct LCMultitaskSettingView: View {
+ 
+                 }
+             }
++
++            Section {
++                Toggle(isOn: $locationKeepAlive) {
++                    Text("lc.settings.locationKeepAlive".loc)
++                }
++            } footer: {
++                Text("lc.settings.locationKeepAliveDesc".loc)
++            }
++
++            Section {
++                Toggle(isOn: $backgroundAudioKeepAlive) {
++                    Text("lc.settings.backgroundAudioKeepAlive".loc)
++                }
++                Toggle(isOn: $pipKeepAlive) {
++                    Text("lc.settings.pipKeepAlive".loc)
++                }
++            } header: {
++                Text("lc.settings.keepAlive.section".loc)
++            } footer: {
++                VStack(alignment: .leading, spacing: 8) {
++                    Text("lc.settings.backgroundAudioKeepAliveDesc".loc)
++                    Text("lc.settings.pipKeepAliveDesc".loc)
++                    Text("lc.settings.keepAliveFooter".loc)
++                }
++            }
+             
+             Section {
+                 VStack(alignment: .leading, spacing: 12) {
+@@ -88,5 +122,360 @@ struct LCMultitaskSettingView: View {
+         }
+         .navigationTitle("lc.appBanner.multitask".loc)
+         .navigationBarTitleDisplayMode(.inline)
++        .onAppear {
++            LCKeepAliveManager.shared.applyStoredSettings()
++        }
++        .onChange(of: locationKeepAlive) { _ in
++            LCKeepAliveManager.shared.applyStoredSettings()
++        }
++        .onChange(of: backgroundAudioKeepAlive) { _ in
++            LCKeepAliveManager.shared.applyStoredSettings()
++        }
++        .onChange(of: pipKeepAlive) { _ in
++            LCKeepAliveManager.shared.applyStoredSettings()
++        }
++    }
++}
++
++// MARK: - Keep-alive channels
++
++final class LCKeepAliveManager: NSObject, CLLocationManagerDelegate, AVPictureInPictureControllerDelegate {
++    static let shared = LCKeepAliveManager()
++
++    private var observersInstalled = false
++    private var inBackground = false
++
++    private var locationEnabled = false
++    private var audioEnabled = false
++    private var pipEnabled = false
++
++    private var locationManager: CLLocationManager?
++    private var audioPlayer: AVAudioPlayer?
++    private var watchdog: Timer?
++
++    private var pipPlayer: AVPlayer?
++    private var pipLayer: AVPlayerLayer?
++    private var pipContainer: UIView?
++    private var pipController: AVPictureInPictureController?
++    private var pipEndObserver: NSObjectProtocol?
++
++    private override init() {
++        super.init()
++    }
++
++    deinit {
++        NotificationCenter.default.removeObserver(self)
++        if let pipEndObserver { NotificationCenter.default.removeObserver(pipEndObserver) }
++    }
++
++    func applyStoredSettings() {
++        let ud = UserDefaults.standard
++        let location = ud.object(forKey: "LCLocationKeepAlive") as? Bool ?? true
++        let audio = ud.bool(forKey: "LCBackgroundAudioKeepAlive")
++        let pip = ud.bool(forKey: "LCPiPKeepAlive")
++        apply(location: location, audio: audio, pip: pip)
++    }
++
++    func apply(location: Bool, audio: Bool, pip: Bool) {
++        locationEnabled = location
++        audioEnabled = audio
++        pipEnabled = pip
++        installObserversIfNeeded()
++        inBackground = UIApplication.shared.applicationState == .background
++
++        if location { startLocation() } else { stopLocation() }
++
++        if inBackground && audio { startAudio() } else { stopAudio() }
++        if #available(iOS 15.0, *) {
++            if inBackground && pip { startPiP() } else { stopPiP() }
++        } else {
++            stopPiP()
++        }
++    }
++
++    // MARK: Observers
++
++    private func installObserversIfNeeded() {
++        guard !observersInstalled else { return }
++        observersInstalled = true
++        NotificationCenter.default.addObserver(
++            self,
++            selector: #selector(appDidEnterBackground),
++            name: UIApplication.didEnterBackgroundNotification,
++            object: nil
++        )
++        NotificationCenter.default.addObserver(
++            self,
++            selector: #selector(appWillEnterForeground),
++            name: UIApplication.willEnterForegroundNotification,
++            object: nil
++        )
++        NotificationCenter.default.addObserver(
++            self,
++            selector: #selector(audioInterruption(_:)),
++            name: AVAudioSession.interruptionNotification,
++            object: AVAudioSession.sharedInstance()
++        )
++    }
++
++    @objc private func appDidEnterBackground() {
++        inBackground = true
++        if audioEnabled { startAudio() }
++        if #available(iOS 15.0, *) {
++            if pipEnabled { startPiP() }
++        }
++    }
++
++    @objc private func appWillEnterForeground() {
++        inBackground = false
++        stopAudio()
++        stopPiP()
++    }
++
++    @objc private func audioInterruption(_ note: Notification) {
++        guard let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
++              type == AVAudioSessionInterruptionType.ended.rawValue,
++              inBackground, audioEnabled else { return }
++        startAudio()
++    }
++
++    // MARK: Location keep-alive
++
++    private func startLocation() {
++        guard locationManager == nil else { return }
++        let manager = CLLocationManager()
++        manager.delegate = self
++        manager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
++        manager.distanceFilter = 1_000_000
++        manager.activityType = .other
++        manager.pausesLocationUpdatesAutomatically = false
++        manager.allowsBackgroundLocationUpdates = true
++        if #available(iOS 14.5, *) {
++            manager.showsBackgroundLocationIndicator = true
++        }
++        manager.requestAlwaysAuthorization()
++        manager.startUpdatingLocation()
++        locationManager = manager
++    }
++
++    private func stopLocation() {
++        locationManager?.stopUpdatingLocation()
++        locationManager?.delegate = nil
++        locationManager = nil
++    }
++
++    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
++        guard locationEnabled else { return }
++        switch manager.authorizationStatus {
++        case .authorizedAlways, .authorizedWhenInUse:
++            if manager.location == nil { manager.startUpdatingLocation() }
++        default:
++            break
++        }
++    }
++
++    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
++        // Keep the session alive; CoreLocation will retry. Avoid crashing the host.
++    }
++
++    // MARK: Silent audio keep-alive
++
++    private static func silentWAVData() -> Data {
++        let sampleRate: UInt32 = 8000
++        let channels: UInt16 = 1
++        let bits: UInt16 = 16
++        let dataSize = sampleRate * UInt32(channels) * UInt32(bits / 8)
++        let chunkSize = 36 + dataSize
++        let blockAlign = channels * (bits / 8)
++        let byteRate = sampleRate * UInt32(blockAlign)
++
++        var bytes: [UInt8] = []
++        func appendLE<T: FixedWidthInteger>(_ value: T) {
++            var v = value
++            withUnsafeBytes(of: &v) { bytes.append(contentsOf: $0) }
++        }
++
++        bytes.append(contentsOf: Array("RIFF".utf8))
++        appendLE(chunkSize)
++        bytes.append(contentsOf: Array("WAVE".utf8))
++        bytes.append(contentsOf: Array("fmt ".utf8))
++        appendLE(UInt32(16))
++        appendLE(UInt16(1))
++        appendLE(channels)
++        appendLE(sampleRate)
++        appendLE(byteRate)
++        appendLE(blockAlign)
++        appendLE(bits)
++        bytes.append(contentsOf: Array("data".utf8))
++        appendLE(dataSize)
++        bytes.append(contentsOf: [UInt8](repeating: 0, count: Int(dataSize)))
++        return Data(bytes)
++    }
++
++    private func startAudio() {
++        guard audioPlayer == nil else { return }
++        do {
++            let session = AVAudioSession.sharedInstance()
++            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
++            try session.setActive(true)
++            let player = try AVAudioPlayer(data: Self.silentWAVData())
++            player.numberOfLoops = -1
++            player.volume = 0.0
++            player.prepareToPlay()
++            player.play()
++            audioPlayer = player
++        } catch {
++            audioPlayer = nil
++        }
++
++        if watchdog == nil {
++            watchdog = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
++                guard let self, self.inBackground, self.audioEnabled else { return }
++                if let player = self.audioPlayer, !player.isPlaying {
++                    player.play()
++                } else if self.audioPlayer == nil {
++                    self.startAudio()
++                }
++            }
++        }
++    }
++
++    private func stopAudio() {
++        watchdog?.invalidate()
++        watchdog = nil
++        audioPlayer?.pause()
++        audioPlayer = nil
++        try? AVAudioSession.sharedInstance().setActive(
++            false,
++            options: [.notifyOthersOnDeactivation]
++        )
++    }
++
++    // MARK: Thin-line PiP keep-alive
++
++    private static func pipVideoURL() -> URL? {
++        let url = FileManager.default.temporaryDirectory
++            .appendingPathComponent("lc_pip_keepalive.mp4")
++        if FileManager.default.fileExists(atPath: url.path) { return url }
++
++        guard let writer = try? AVAssetWriter(outputURL: url, fileType: .mp4) else { return nil }
++        let settings: [String: Any] = [
++            AVVideoCodecKey: AVVideoCodecType.h264,
++            AVVideoWidthKey: 16,
++            AVVideoHeightKey: 2
++        ]
++        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
++        input.expectsMediaDataInRealTime = false
++        guard writer.canAdd(input) else { return nil }
++        writer.add(input)
++
++        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
++            assetWriterInput: input,
++            sourcePixelBufferAttributes: [
++                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32ARGB,
++                kCVPixelBufferWidthKey as String: 16,
++                kCVPixelBufferHeightKey as String: 2
++            ]
++        )
++
++        var pixelBuffer: CVPixelBuffer?
++        guard CVPixelBufferCreate(
++            kCFAllocatorDefault, 16, 2,
++            kCVPixelFormatType_32ARGB, nil, &pixelBuffer
++        ) == kCVReturnSuccess, let buffer = pixelBuffer else { return nil }
++
++        CVPixelBufferLockBaseAddress(buffer, [])
++        if let base = CVPixelBufferGetBaseAddress(buffer) {
++            let ptr = base.assumingMemoryBound(to: UInt8.self)
++            let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
++            for col in 0..<16 {
++                let offset = col * 4
++                ptr[offset] = 255
++                ptr[offset + 1] = 255
++                ptr[offset + 2] = 255
++                ptr[offset + 3] = 255
++            }
++            _ = rowBytes
++        }
++        CVPixelBufferUnlockBaseAddress(buffer, [])
++
++        writer.startWriting()
++        writer.startSession(atSourceTime: .zero)
++        for frame in 0..<30 {
++            var waited = 0
++            while !input.isReadyForMoreMediaData && waited < 500 {
++                Thread.sleep(forTimeInterval: 0.01)
++                waited += 1
++            }
++            guard input.isReadyForMoreMediaData else { break }
++            adaptor.append(buffer, withPresentationTime: CMTime(value: Int64(frame), timescale: 30))
++        }
++        input.markAsFinished()
++        writer.finishWriting {}
++        var waited = 0
++        while writer.status == .writing && waited < 500 {
++            Thread.sleep(forTimeInterval: 0.01)
++            waited += 1
++        }
++        return writer.status == .completed ? url : nil
++    }
++
++    @available(iOS 15.0, *)
++    private func startPiP() {
++        guard pipController == nil, let url = Self.pipVideoURL() else { return }
++
++        let player = AVPlayer(url: url)
++        player.isMuted = true
++        player.actionAtItemEnd = .none
++        pipEndObserver = NotificationCenter.default.addObserver(
++            forName: .AVPlayerItemDidPlayToEndTime,
++            object: player.currentItem,
++            queue: .main
++        ) { [weak player] _ in
++            player?.seek(to: .zero)
++            player?.play()
++        }
++
++        let layer = AVPlayerLayer(player: player)
++        layer.frame = CGRect(x: 0, y: 0, width: 16, height: 2)
++        layer.videoGravity = .resizeAspectFill
++
++        let container = UIView(frame: layer.frame)
++        container.alpha = 0.01
++        container.layer.addSublayer(layer)
++        UIApplication.shared.windows.first?.addSubview(container)
++
++        player.play()
++
++        let controller = AVPictureInPictureController(playerLayer: layer)
++        controller.delegate = self
++
++        pipPlayer = player
++        pipLayer = layer
++        pipContainer = container
++        pipController = controller
++
++        if controller.isPictureInPicturePossible {
++            controller.startPictureInPicture()
++        }
++    }
++
++    private func stopPiP() {
++        if #available(iOS 15.0, *) {
++            pipController?.stopPictureInPicture()
++        }
++        if let pipEndObserver { NotificationCenter.default.removeObserver(pipEndObserver) }
++        pipEndObserver = nil
++        pipPlayer?.pause()
++        pipLayer?.removeFromSuperlayer()
++        pipContainer?.removeFromSuperview()
++        pipController = nil
++        pipPlayer = nil
++        pipLayer = nil
++        pipContainer = nil
++    }
++
++    func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
++        // Do not auto-restart: the user may have dismissed it intentionally.
+     }
+ }
+diff --git a/Resources/Localizable.xcstrings b/Resources/Localizable.xcstrings
+index 6b4f98a..e64d9fb 100644
+--- a/Resources/Localizable.xcstrings
++++ b/Resources/Localizable.xcstrings
+@@ -26001,6 +26001,190 @@
+         }
+       }
+     },
++    "lc.settings.keepAlive.section" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Backup keep-alive channels (experimental)"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "备用保活通道（实验性）"
++          }
++        },
++        "zh-Hant" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "備用保活通道（實驗性）"
++          }
++        }
++      }
++    },
++    "lc.settings.locationKeepAlive" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Strongest location keep-alive (recommended)"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "定位最强保活（推荐）"
++          }
++        },
++        "zh-Hant" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "定位最強保活（推薦）"
++          }
++        }
++      }
++    },
++    "lc.settings.locationKeepAliveDesc" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Keeps a continuous location session like a navigation app. Even when other apps are open, audio is muted, or Picture-in-Picture is active, the system will reclaim multitask windows last. The distance filter is maxed out so GPS is rarely woken; a location arrow may appear in the status bar. Requires 'Always Allow' location permission."
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "像导航 App 一样维持持续定位会话，即使其他 App 打开、静音播放或画中画，系统也会最后才回收多任务窗口。已把距离阈值拉满，基本不真正唤醒 GPS；状态栏可能出现定位箭头。需要授予「始终允许」定位权限。"
++          }
++        },
++        "zh-Hant" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "像導航 App 一樣維持持續定位工作階段，即使其他 App 開啟、靜音播放或畫中畫，系統也會最後才回收多工視窗。已把距離閾值拉滿，基本不真正喚醒 GPS；狀態列可能出現定位箭頭。需要授予「始終允許」定位權限。"
++          }
++        }
++      }
++    },
++    "lc.settings.backgroundAudioKeepAlive" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Keep multitask windows alive in background"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "后台保活多任务窗口"
++          }
++        },
++        "zh-Hant" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "背景保活多工視窗"
++          }
++        }
++      }
++    },
++    "lc.settings.backgroundAudioKeepAliveDesc" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Plays silent audio so multitask windows are not reclaimed after locking the screen or switching apps. Slightly increases power usage and automatically resumes after interruptions such as calls."
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "通过播放无声音频，让多任务窗口在锁屏和切换到其他 App 后不被系统回收。会略微增加耗电，来电等中断后自动恢复。"
++          }
++        },
++        "zh-Hant" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "透過播放無聲音訊，讓多工視窗在鎖屏和切換到其他 App 後不被系統回收。會略微增加耗電，來電等中斷後自動恢復。"
++          }
++        }
++      }
++    },
++    "lc.settings.pipKeepAlive" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Dual keep-alive with Picture-in-Picture"
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "画中画双重保活"
++          }
++        },
++        "zh-Hant" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "畫中畫雙重保活"
++          }
++        }
++      }
++    },
++    "lc.settings.pipKeepAliveDesc" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Adds an independent background keep-alive channel. When backgrounded, only a very thin line Picture-in-Picture appears in a corner (almost invisible), making windows harder to reclaim without affecting the 120fps multitask frame rate."
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "额外增加一条独立的后台保活通道，切到后台时屏幕角落只出现一条极细的横线画中画（几乎不可见），让窗口更难被系统回收；不影响多任务窗口的 120fps 帧率。"
++          }
++        },
++        "zh-Hant" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "額外增加一條獨立的背景保活通道，切到背景時螢幕角落只出現一條極細的橫線畫中畫（幾乎不可見），讓視窗更難被系統回收；不影響多工視窗的 120fps 幀率。"
++          }
++        }
++      }
++    },
++    "lc.settings.keepAliveFooter" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "Location keep-alive is strong enough in practice; these channels are off by default to reduce heat. Only enable them for testing if a future system update breaks location keep-alive."
++          }
++        },
++        "zh-Hans" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "实测定位保活足够强，这些通道默认关闭，减少发热。仅当未来系统更新导致定位保活失效时，再按需开启测试。"
++          }
++        },
++        "zh-Hant" : {
++          "stringUnit" : {
++            "state" : "translated",
++            "value" : "實測定位保活足夠強，這些通道預設關閉，減少發熱。僅當未來系統更新導致定位保活失效時，再按需開啟測試。"
++          }
++        }
++      }
++    },
+     "lc.settings.multitaskMode" : {
+       "extractionState" : "stale",
+       "localizations" : {

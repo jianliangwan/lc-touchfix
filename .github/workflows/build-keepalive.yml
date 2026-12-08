@@ -1,0 +1,88 @@
+name: Build LiveContainer Nightly + KeepAlive
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'keepalive-port-to-nightly.patch'
+      - '.github/workflows/build-keepalive.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build & release IPA (nightly 5e25b29 + keep-alive, ad-hoc signed)
+    runs-on: xcode-27
+    env:
+      scheme: LiveContainer
+      archive_path: archive
+      LC_COMMIT: 5e25b29094b47cce3112de078d5cf63ac363bb8d
+    steps:
+      - name: Select Xcode 27.2
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: '27.2'
+
+      - name: Checkout meta (patch + workflow)
+        uses: actions/checkout@v4
+        with:
+          path: meta
+
+      - name: Checkout official nightly source @ 5e25b29
+        run: |
+          git clone --filter=blob:none https://github.com/LiveContainer/LiveContainer.git src
+          cd src
+          git checkout "$LC_COMMIT"
+          git submodule update --init --recursive
+
+      - name: Apply keep-alive patch
+        working-directory: src
+        run: |
+          git apply ../meta/keepalive-port-to-nightly.patch
+          grep -q "LCKeepAliveManager" LiveContainerSwiftUI/Views/Settings/LCMultitaskSettingView.swift && echo "keep-alive patch applied OK"
+
+      - name: Install tooling
+        run: |
+          command -v wget >/dev/null 2>&1 || brew install wget
+          gem install xcpretty --no-document
+
+      - name: Show Xcode version
+        working-directory: src
+        run: xcodebuild -version
+
+      - name: Archive (no signing)
+        working-directory: src
+        run: |
+          set -o pipefail
+          xcodebuild archive \
+            -archivePath "$archive_path" \
+            -scheme "$scheme" \
+            -project LiveContainer.xcodeproj \
+            -sdk iphoneos \
+            -arch arm64 \
+            -configuration Release \
+            CODE_SIGNING_ALLOWED=NO | xcpretty
+
+      - name: Create IPA (official packaging + ad-hoc sign)
+        working-directory: src
+        run: sh .github/build_github.sh
+
+      - name: List artifacts
+        working-directory: src
+        run: ls -lh *.ipa
+
+      - name: Publish IPAs to release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: keepalive-nightly-${{ github.run_id }}
+          name: "LiveContainer Nightly + KeepAlive IPA"
+          body: |
+            Official nightly 3.8.15 (commit 5e25b29) + keep-alive toggles ported from the 3.8.10 fork (location / silent audio / Picture-in-Picture).
+
+            Ad-hoc signed with ldid. Sideload with SideStore / AltStore / Sideloadly. Install with AirDrop or a signing service.
+
+            Note: grant "Always Allow" location permission on first launch for the location keep-alive channel.
+          files: |
+            src/LiveContainer.ipa
+            src/LiveContainer+SideStore.ipa
