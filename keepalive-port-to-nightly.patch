@@ -11,7 +11,7 @@ index 8c2463b..2da4b94 100644
              await Self.initMiscellaneous()
          }
 diff --git a/LiveContainerSwiftUI/Views/Settings/LCMultitaskSettingView.swift b/LiveContainerSwiftUI/Views/Settings/LCMultitaskSettingView.swift
-index 61b166e..748c187 100644
+index 61b166e..1a0c45a 100644
 --- a/LiveContainerSwiftUI/Views/Settings/LCMultitaskSettingView.swift
 +++ b/LiveContainerSwiftUI/Views/Settings/LCMultitaskSettingView.swift
 @@ -6,6 +6,11 @@
@@ -71,7 +71,7 @@ index 61b166e..748c187 100644
              
              Section {
                  VStack(alignment: .leading, spacing: 12) {
-@@ -88,5 +122,362 @@ struct LCMultitaskSettingView: View {
+@@ -88,5 +122,367 @@ struct LCMultitaskSettingView: View {
          }
          .navigationTitle("lc.appBanner.multitask".loc)
          .navigationBarTitleDisplayMode(.inline)
@@ -187,7 +187,7 @@ index 61b166e..748c187 100644
 +
 +    @objc private func audioInterruption(_ note: Notification) {
 +        guard let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-+              type == AVAudioSessionInterruptionType.ended.rawValue,
++              type == AVAudioSession.InterruptionType.ended.rawValue,
 +              inBackground, audioEnabled else { return }
 +        startAudio()
 +    }
@@ -402,7 +402,12 @@ index 61b166e..748c187 100644
 +
 +        player.play()
 +
-+        let controller = AVPictureInPictureController(playerLayer: layer)
++        guard let controller = AVPictureInPictureController(playerLayer: layer) else {
++            pipPlayer = nil
++            pipLayer = nil
++            container.removeFromSuperview()
++            return
++        }
 +        controller.delegate = self
 +
 +        pipPlayer = player
