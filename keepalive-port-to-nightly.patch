@@ -11,7 +11,7 @@ index 8c2463b..2da4b94 100644
              await Self.initMiscellaneous()
          }
 diff --git a/LiveContainerSwiftUI/Views/Settings/LCMultitaskSettingView.swift b/LiveContainerSwiftUI/Views/Settings/LCMultitaskSettingView.swift
-index 61b166e..94b89d1 100644
+index 61b166e..748c187 100644
 --- a/LiveContainerSwiftUI/Views/Settings/LCMultitaskSettingView.swift
 +++ b/LiveContainerSwiftUI/Views/Settings/LCMultitaskSettingView.swift
 @@ -6,6 +6,11 @@
@@ -71,7 +71,7 @@ index 61b166e..94b89d1 100644
              
              Section {
                  VStack(alignment: .leading, spacing: 12) {
-@@ -88,5 +122,360 @@ struct LCMultitaskSettingView: View {
+@@ -88,5 +122,362 @@ struct LCMultitaskSettingView: View {
          }
          .navigationTitle("lc.appBanner.multitask".loc)
          .navigationBarTitleDisplayMode(.inline)
@@ -396,7 +396,9 @@ index 61b166e..94b89d1 100644
 +        let container = UIView(frame: layer.frame)
 +        container.alpha = 0.01
 +        container.layer.addSublayer(layer)
-+        UIApplication.shared.windows.first?.addSubview(container)
++        if let window = (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.windows.first {
++            window.addSubview(container)
++        }
 +
 +        player.play()
 +
